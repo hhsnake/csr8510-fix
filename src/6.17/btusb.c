@@ -882,6 +882,7 @@ struct qca_dump_info {
 #define BTUSB_FAKE_CSR		18
 #define BTUSB_CSR_EVENT_SEEN	19
 #define BTUSB_RESET		20
+#define BTUSB_BARROT_SCO_RECOVERY	21
 
 struct btusb_data {
 	struct hci_dev       *hdev;
@@ -1962,6 +1963,7 @@ static int btusb_open(struct hci_dev *hdev)
 	if (err < 0)
 		return err;
 
+	clear_bit(BTUSB_BARROT_SCO_RECOVERY, &data->flags);
 	clear_bit(BTUSB_CSR_EVENT_SEEN, &data->flags);
 
 	/* Patching USB firmware files prior to starting any URBs of HCI path
@@ -2539,6 +2541,69 @@ done:
 	return hci_recv_frame(hdev, skb);
 }
 
+/* A Barrot 8891 can retain a voice link after Linux has released it. */
+static bool btusb_barrot_stale_sco(struct hci_dev *hdev, const bdaddr_t *peer)
+{
+	struct hci_conn *conn;
+	bool acl_connected = false, setup_pending = false;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(conn, &hdev->conn_hash.list, list) {
+		u16 state = READ_ONCE(conn->state);
+
+		if (bacmp(&conn->dst, peer))
+			continue;
+		if (conn->type == ACL_LINK && state == BT_CONNECTED)
+			acl_connected = true;
+		if (conn->type != SCO_LINK && conn->type != ESCO_LINK)
+			continue;
+		if (state == BT_CONNECTED) {
+			setup_pending = false;
+			break;
+		}
+		if (state == BT_CONNECT && READ_ONCE(conn->out))
+			setup_pending = true;
+	}
+	rcu_read_unlock();
+
+	return acl_connected && setup_pending;
+}
+
+static int btusb_recv_event_barrot(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	struct btusb_data *data = hci_get_drvdata(hdev);
+	struct hci_event_hdr *hdr = (void *)skb->data;
+	struct hci_ev_sync_conn_complete *ev;
+	bdaddr_t peer;
+	int err, ret;
+
+	if (skb->len != sizeof(*hdr) + sizeof(*ev) ||
+	    hdr->evt != HCI_EV_SYNC_CONN_COMPLETE || hdr->plen != sizeof(*ev))
+		return btusb_recv_event_csr(hdev, skb);
+
+	ev = (void *)(hdr + 1);
+	/* 0x0a: Synchronous Connection Limit To A Device Exceeded. */
+	if (ev->status != 0x0a ||
+	    (ev->link_type != SCO_LINK && ev->link_type != ESCO_LINK) ||
+	    !btusb_barrot_stale_sco(hdev, &ev->bdaddr) ||
+	    test_and_set_bit(BTUSB_BARROT_SCO_RECOVERY, &data->flags))
+		return hci_recv_frame(hdev, skb);
+
+	bacpy(&peer, &ev->bdaddr);
+	/* Queue the real completion before the core's hardware-error event. */
+	ret = hci_recv_frame(hdev, skb);
+	if (!ret) {
+		bt_dev_warn(hdev, "Barrot: starting controller recovery for %pMR after SCO setup status 0x0a",
+			    &peer);
+		err = hci_reset_dev(hdev);
+		if (!err)
+			return ret;
+		bt_dev_err(hdev, "Barrot: failed to queue controller recovery (%d)", err);
+	}
+	clear_bit(BTUSB_BARROT_SCO_RECOVERY, &data->flags);
+	return ret;
+}
+
 static void btusb_log_csr_pm_state(struct hci_dev *hdev, struct btusb_data *data,
 				   const char *stage, int ret)
 {
@@ -2672,8 +2737,12 @@ static int btusb_setup_csr(struct hci_dev *hdev)
 	if (is_fake) {
 		int waited;
 
-		if (bcdDevice == 0x8891 && le16_to_cpu(rp->manufacturer) == 2279)
+		if (bcdDevice == 0x8891 && le16_to_cpu(rp->manufacturer) == 2279) {
 			hdev->post_init = btusb_barrot_post_init;
+			data->recv_event = btusb_recv_event_barrot;
+		} else {
+			data->recv_event = btusb_recv_event_csr;
+		}
 
 		bt_dev_warn(hdev, "CSR: Unbranded CSR clone detected; adding workarounds and force-suspending once...");
 		set_bit(BTUSB_FAKE_CSR, &data->flags);
@@ -2688,8 +2757,6 @@ static int btusb_setup_csr(struct hci_dev *hdev)
 		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_FILTER_CLEAR_ALL);
 		hci_set_quirk(hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
 		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_READ_PAGE_SCAN_TYPE);
-
-		data->recv_event = btusb_recv_event_csr;
 
 		/* Clear the reset quirk since this is not an actual
 		 * early Bluetooth 1.1 device from CSR.

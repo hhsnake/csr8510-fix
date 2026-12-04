@@ -46,6 +46,11 @@ enough for this hardware. This patch additionally:
 * on the Barrot controller with USB device revision `0x8891` and HCI
   manufacturer `2279`, sets 16-bit CVSD PCM after HCI initialization for the
   `src/6.17` kernel variant, matching the Linux SCO socket default;
+* on the same Barrot variant, a failed outgoing voice setup with HCI status
+  `0x0a` triggers Bluetooth core recovery when the headset has a connected
+  ACL and no established voice link. The kernel logs the headset address
+  and reopens the controller. All devices on that adapter disconnect during
+  recovery, and reconnect timing depends on the host and headsets;
 * auto-recovers with a USB reset from init failures and command timeouts,
   including a dongle that answers nothing at all — not even the very first
   `Reset` (0x0c03) — instead of leaving the controller stuck.

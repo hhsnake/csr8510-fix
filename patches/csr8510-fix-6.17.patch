@@ -376,3 +376,116 @@ diff --git a/drivers/bluetooth/btusb.c b/drivers/bluetooth/btusb.c
  MODULE_AUTHOR("Marcel Holtmann <marcel@holtmann.org>");
  MODULE_DESCRIPTION("Generic Bluetooth USB driver ver " VERSION);
  MODULE_VERSION(VERSION);
+diff --git a/drivers/bluetooth/btusb.c b/drivers/bluetooth/btusb.c
+--- a/drivers/bluetooth/btusb.c
++++ b/drivers/bluetooth/btusb.c
+@@ -2556,0 +2557,23 @@
++/* The Barrot 8891 controller resets its global PCM setting to 8-bit,
++ * whereas Linux SCO sockets default to signed 16-bit CVSD. Set it after
++ * HCI initialization so the controller and USB alternate setting agree.
++ */
++static int btusb_barrot_post_init(struct hci_dev *hdev)
++{
++	struct hci_cp_write_voice_setting cp = {
++		.voice_setting = cpu_to_le16(BT_VOICE_CVSD_16BIT),
++	};
++	struct sk_buff *skb;
++
++	skb = __hci_cmd_sync(hdev, HCI_OP_WRITE_VOICE_SETTING, sizeof(cp),
++			     &cp, HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb)) {
++		bt_dev_err(hdev, "Barrot: failed to set 16-bit SCO voice setting (%ld)",
++			   PTR_ERR(skb));
++		return PTR_ERR(skb);
++	}
++	kfree_skb(skb);
++	bt_dev_info(hdev, "Barrot: set 16-bit SCO voice setting");
++	return 0;
++}
++
+@@ -2650,0 +2674,3 @@
++
++		if (bcdDevice == 0x8891 && le16_to_cpu(rp->manufacturer) == 2279)
++			hdev->post_init = btusb_barrot_post_init;
+diff --git a/drivers/bluetooth/btusb.c b/drivers/bluetooth/btusb.c
+--- a/drivers/bluetooth/btusb.c
++++ b/drivers/bluetooth/btusb.c
+@@ -884,0 +885 @@
++#define BTUSB_BARROT_SCO_RECOVERY	21
+@@ -1964,0 +1966 @@
++	clear_bit(BTUSB_BARROT_SCO_RECOVERY, &data->flags);
+@@ -2541,0 +2544,63 @@
++/* A Barrot 8891 can retain a voice link after Linux has released it. */
++static bool btusb_barrot_stale_sco(struct hci_dev *hdev, const bdaddr_t *peer)
++{
++	struct hci_conn *conn;
++	bool acl_connected = false, setup_pending = false;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(conn, &hdev->conn_hash.list, list) {
++		u16 state = READ_ONCE(conn->state);
++
++		if (bacmp(&conn->dst, peer))
++			continue;
++		if (conn->type == ACL_LINK && state == BT_CONNECTED)
++			acl_connected = true;
++		if (conn->type != SCO_LINK && conn->type != ESCO_LINK)
++			continue;
++		if (state == BT_CONNECTED) {
++			setup_pending = false;
++			break;
++		}
++		if (state == BT_CONNECT && READ_ONCE(conn->out))
++			setup_pending = true;
++	}
++	rcu_read_unlock();
++
++	return acl_connected && setup_pending;
++}
++
++static int btusb_recv_event_barrot(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	struct btusb_data *data = hci_get_drvdata(hdev);
++	struct hci_event_hdr *hdr = (void *)skb->data;
++	struct hci_ev_sync_conn_complete *ev;
++	bdaddr_t peer;
++	int err, ret;
++
++	if (skb->len != sizeof(*hdr) + sizeof(*ev) ||
++	    hdr->evt != HCI_EV_SYNC_CONN_COMPLETE || hdr->plen != sizeof(*ev))
++		return btusb_recv_event_csr(hdev, skb);
++
++	ev = (void *)(hdr + 1);
++	/* 0x0a: Synchronous Connection Limit To A Device Exceeded. */
++	if (ev->status != 0x0a ||
++	    (ev->link_type != SCO_LINK && ev->link_type != ESCO_LINK) ||
++	    !btusb_barrot_stale_sco(hdev, &ev->bdaddr) ||
++	    test_and_set_bit(BTUSB_BARROT_SCO_RECOVERY, &data->flags))
++		return hci_recv_frame(hdev, skb);
++
++	bacpy(&peer, &ev->bdaddr);
++	/* Queue the real completion before the core's hardware-error event. */
++	ret = hci_recv_frame(hdev, skb);
++	if (!ret) {
++		bt_dev_warn(hdev, "Barrot: starting controller recovery for %pMR after SCO setup status 0x0a",
++			    &peer);
++		err = hci_reset_dev(hdev);
++		if (!err)
++			return ret;
++		bt_dev_err(hdev, "Barrot: failed to queue controller recovery (%d)", err);
++	}
++	clear_bit(BTUSB_BARROT_SCO_RECOVERY, &data->flags);
++	return ret;
++}
++
+@@ -2675 +2740 @@
+-		if (bcdDevice == 0x8891 && le16_to_cpu(rp->manufacturer) == 2279)
++		if (bcdDevice == 0x8891 && le16_to_cpu(rp->manufacturer) == 2279) {
+@@ -2676,0 +2742,4 @@
++			data->recv_event = btusb_recv_event_barrot;
++		} else {
++			data->recv_event = btusb_recv_event_csr;
++		}
+@@ -2691,2 +2759,0 @@
+-
+-		data->recv_event = btusb_recv_event_csr;
